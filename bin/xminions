@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""xminions: run implementation tasks as headless minions on the default Claude account.
+
+  xminions                 run the dispatcher (foreground)
+  xminions status          show queued and running tasks
+  xminions spend [--since YYYY-MM-DD] [--by day,model]   spend totals from spend.jsonl
+
+See README.md. Minion rules: ~/.xminions/CLAUDE.md.
+"""
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get("XM_ROOT") or os.path.join(HOME, ".xminions")  # XM_ROOT: separate state, e.g. tests
+INBOX = os.path.join(ROOT, "inbox")
+PROC = os.path.join(INBOX, "processing")
+DONE = os.path.join(INBOX, "done")
+RUNS = os.path.join(ROOT, "runs")
+OUTBOX = os.path.join(ROOT, "outbox")
+REGISTRY = os.path.join(ROOT, "registry.json")
+SPEND = os.path.join(ROOT, "spend.jsonl")
+LOG = os.path.join(ROOT, "hub.log")
+PIDFILE = os.path.join(ROOT, "dispatcher.pid")
+RULES = os.path.join(ROOT, "CLAUDE.md")
+GH_EMPTY = os.path.join(ROOT, "gh-empty")
+# own config dir: no user CLAUDE.md, skills or hooks
+CONFIG_DIR = os.path.join(ROOT, "claude-home")
+DEFAULT_SETTINGS = os.path.join(HOME, ".claude", "settings.json")
+
+MAX_GLOBAL = int(os.environ.get("XM_MAX_GLOBAL", "10"))
+TICK = 2
+HEARTBEAT = 60
+DEFAULT_TIMEOUT_MIN = 60
+DEFAULT_MAX_TURNS = 200
+DEFAULT_MODEL = "sonnet"
+
+CLAUDE_MODELS = {
+    "fable": "claude-fable-5-2",
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+}
+LATER_BACKENDS = {"codex", "glm"}
+TERMINAL = {"done", "blocked", "question", "failed", "timeout", "rejected"}
+TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
+ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(msg):
+    line = f"{now()} {msg}"
+    print(line, flush=True)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def write_atomic(path, text):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+# ---------- validation ----------
+
+def validate_request(req, req_id):
+    if req.get("id") != req_id:
+        return f"id {req.get('id')!r} does not match file name {req_id!r}"
+    if not ID_RE.match(str(req.get("from", ""))):
+        return "from is missing or has characters other than letters, digits, '.', '_' and '-'"
+    tasks = req.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return "tasks must be a non-empty list"
+    seen_ids, seen_cwd = set(), set()
+    for t in tasks:
+        tid = str(t.get("task", ""))
+        if not ID_RE.match(tid):
+            return f"task id {tid!r} is missing or invalid"
+        if tid in seen_ids:
+            return f"task id {tid} appears twice"
+        seen_ids.add(tid)
+        model = t.get("model", DEFAULT_MODEL)
+        if model in LATER_BACKENDS:
+            return f"task {tid}: backend {model} is not supported yet"
+        if model not in CLAUDE_MODELS:
+            return f"task {tid}: unknown model {model!r}"
+        if not t.get("goal"):
+            return f"task {tid}: no goal"
+        if not t.get("acceptance"):
+            return f"task {tid}: no acceptance"
+        cwd = t.get("cwd", "")
+        if not os.path.isabs(cwd):
+            return f"task {tid}: cwd must be an absolute worktree path"
+        real = os.path.realpath(cwd)
+        if real.startswith(TEMP_PREFIXES):
+            return f"task {tid}: worktree {cwd} is under a temp directory, where the repo CLAUDE.md does not load"
+        if real in seen_cwd:
+            return f"task {tid}: two tasks name the worktree {cwd}"
+        seen_cwd.add(real)
+        if not t.get("base_sha"):
+            return f"task {tid}: no base_sha"
+    return None
+
+
+def check_worktree(t, running_cwds):
+    """Checks made right before launch, since a queued task can wait."""
+    cwd = os.path.realpath(t["cwd"])
+    if cwd in running_cwds:
+        return f"another running task uses {cwd}"
+    rc, top, err = git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0:
+        return f"{cwd} is not a git worktree: {err}"
+    if os.path.realpath(top) != cwd:
+        return f"cwd {cwd} is not the worktree root {top}"
+    rc, dirty, _ = git(cwd, "status", "--porcelain", "--untracked-files=no")
+    if dirty:
+        return f"worktree {cwd} has uncommitted changes to tracked files"
+    _, head, _ = git(cwd, "rev-parse", "HEAD")
+    rc, base, _ = git(cwd, "rev-parse", "--verify", f"{t['base_sha']}^{{commit}}")
+    if rc != 0:
+        return f"base_sha {t['base_sha']} does not resolve in {cwd}"
+    if head != base:
+        return f"HEAD {head[:12]} is not base_sha {base[:12]}"
+    return None
+
+
+# ---------- minion launch ----------
+
+def brief(req, t, report_path):
+    def lines(xs):
+        return "\n".join(f"- {x}" for x in xs) if xs else "- none"
+    _, branch, _ = git(t["cwd"], "rev-parse", "--abbrev-ref", "HEAD")
+    return f"""Task {req['id']}/{t['task']} from {req['from']}. You have no context other than this brief, the repository's CLAUDE.md and the files named below.
+
+Goal: {t['goal']}
+
+Shared context: {req.get('shared_context') or 'none'}
+
+Task context: {t.get('context') or 'none'}
+
+Files to read first:
+{lines(t.get('files'))}
+
+Acceptance commands (run each, put the exact output in the report):
+{lines(t.get('acceptance'))}
+
+Out of scope:
+{lines(t.get('out_of_scope'))}
+
+Worktree {t['cwd']}, branch {branch}, base {t['base_sha']}.
+Write your report to {report_path}, then end.
+"""
+
+
+def minion_env():
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE" or k in (
+               "GH_TOKEN", "GITHUB_TOKEN",
+               # shell auth vars would override the settings.json env
+               "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"))}
+    env["CLAUDE_CONFIG_DIR"] = CONFIG_DIR
+    env["GH_CONFIG_DIR"] = GH_EMPTY
+    # every push URL rewritten to an invalid scheme: no backend can push
+    prefixes = ["https://", "http://", "git@", "ssh://", "git://"]
+    env["GIT_CONFIG_COUNT"] = str(len(prefixes))
+    for i, p in enumerate(prefixes):
+        env[f"GIT_CONFIG_KEY_{i}"] = "url.xminions-no-push://.pushInsteadOf"
+        env[f"GIT_CONFIG_VALUE_{i}"] = p
+    return env
+
+
+def prepare_config_dir():
+    """Copy the env block of ~/.claude/settings.json; auth is a proxy from that env or a login in CONFIG_DIR."""
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    env = load_json(DEFAULT_SETTINGS, {}).get("env", {})
+    path = os.path.join(CONFIG_DIR, "settings.json")
+    write_atomic(path, json.dumps({"env": env}, indent=2))
+    os.chmod(path, 0o600)
+    stray = os.path.join(CONFIG_DIR, "CLAUDE.md")
+    if os.path.exists(stray):
+        return f"{stray} exists; minions must load only ~/.xminions/CLAUDE.md and the repo CLAUDE.md. Remove it."
+    base = env.get("ANTHROPIC_BASE_URL")
+    if base:
+        # proxy from settings: it must answer
+        err = proxy_down(base)
+        if err:
+            return err
+        log(f"AUTH proxy {base}")
+        return None
+    # no proxy: CONFIG_DIR needs its own login
+    st = auth_status(CONFIG_DIR)
+    if not st.get("loggedIn"):
+        return f"{CONFIG_DIR} is not logged in. Run: CLAUDE_CONFIG_DIR={CONFIG_DIR} claude, then /login"
+    log(f"AUTH login org={st.get('orgName')} plan={st.get('subscriptionType')}")
+    return None
+
+
+def auth_status(config_dir):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_") and k != "CLAUDECODE"}
+    env["CLAUDE_CONFIG_DIR"] = config_dir
+    r = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, env=env)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {}
+
+
+def proxy_down(base):
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(base)
+    try:
+        socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=3).close()
+        return None
+    except OSError as e:
+        return f"proxy {base} from {DEFAULT_SETTINGS} is not reachable ({e})"
+
+
+def launch(reg, req, t):
+    key = f"{req['id']}/{t['task']}"
+    run_dir = os.path.join(RUNS, req["id"], t["task"])
+    out_dir = os.path.join(OUTBOX, req["from"], req["id"])
+    os.makedirs(run_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    report = os.path.join(out_dir, f"{t['task']}.md")
+    prompt = brief(req, t, report)
+    with open(os.path.join(run_dir, "prompt.md"), "w") as f:
+        f.write(prompt)
+
+    model = CLAUDE_MODELS[t.get("model", DEFAULT_MODEL)]
+    cmd = ["claude", "-p", "--model", model, "--permission-mode", "auto",
+           "--max-turns", str(t.get("max_turns", DEFAULT_MAX_TURNS)),
+           "--append-system-prompt-file", RULES,
+           "--add-dir", out_dir,
+           "--disallowedTools", "Bash(git push:*)", "Bash(gh:*)",
+           "--output-format", "json"]
+    if model != CLAUDE_MODELS["sonnet"]:
+        cmd += ["--fallback-model", CLAUDE_MODELS["sonnet"]]
+    session = None
+    if t.get("resume"):
+        prev = reg.get(t["resume"])
+        if not prev or not prev.get("session"):
+            return f"resume target {t['resume']} has no session"
+        session = prev["session"]
+        cmd += ["--resume", session]
+    else:
+        session = str(uuid.uuid4())
+        cmd += ["--session-id", session]
+
+    stdin = open(os.path.join(run_dir, "prompt.md"))
+    stdout = open(os.path.join(run_dir, "result.json"), "w")
+    stderr = open(os.path.join(run_dir, "stderr.log"), "w")
+    p = subprocess.Popen(cmd, cwd=t["cwd"], env=minion_env(), stdin=stdin,
+                         stdout=stdout, stderr=stderr, start_new_session=True)
+    for fh in (stdin, stdout, stderr):
+        fh.close()
+    reg[key].update(status="running", pid=p.pid, session=session, model=model,
+                    cwd=os.path.realpath(t["cwd"]), started=now(), started_ts=time.time())
+    log(f"LAUNCH {key} {model} pid={p.pid} session={session} cwd={t['cwd']}")
+    return p
+
+
+# ---------- finishing ----------
+
+def read_report(path):
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return None, None, None
+    m = re.search(r"^Model:\s*(.+)$", text, re.M)
+    s = re.search(r"^Status:\s*([a-z]+)", text, re.M)
+    return text, (m.group(1).strip() if m else None), (s.group(1) if s else None)
+
+
+def finish(reg, key, timed_out=False):
+    e = reg[key]
+    req_id, task = key.split("/", 1)
+    run_dir = os.path.join(RUNS, req_id, task)
+    res = load_json(os.path.join(run_dir, "result.json"), {})
+    report = os.path.join(OUTBOX, e["from"], req_id, f"{task}.md")
+    _, rep_model, rep_status = read_report(report)
+    notes = []
+
+    if timed_out:
+        status = "timeout"
+    elif rep_status in ("done", "blocked", "question", "failed"):
+        status = rep_status
+    else:
+        status = "failed"
+        notes.append("no report or no Status line" if rep_status is None else f"unknown status {rep_status}")
+    if res.get("is_error"):
+        notes.append(f"claude error: {res.get('subtype')}")
+        if status == "done":
+            status = "failed"
+    denials = res.get("permission_denials") or []
+    if denials:
+        notes.append(f"{len(denials)} permission denial(s): " +
+                     "; ".join(str(d.get("tool_name", d))[:80] for d in denials[:5]))
+
+    used_models = list((res.get("modelUsage") or {}).keys())
+    if rep_model and used_models and not any(m in rep_model for m in used_models):
+        notes.append(f"MODEL-MISMATCH: report says {rep_model}, run used {', '.join(used_models)}")
+
+    cwd = e["cwd"]
+    _, head, _ = git(cwd, "rev-parse", "HEAD")
+    _, base, _ = git(cwd, "rev-parse", e["base_sha"])
+    _, count, _ = git(cwd, "rev-list", "--count", f"{base}..{head}")
+    _, numstat, _ = git(cwd, "diff", "--numstat", f"{base}..{head}")
+    added = removed = files = 0
+    for line in numstat.splitlines():
+        a, r, _ = (line.split("\t") + ["", "", ""])[:3]
+        files += 1
+        added += int(a) if a.isdigit() else 0
+        removed += int(r) if r.isdigit() else 0
+    _, dirty, _ = git(cwd, "status", "--porcelain")
+    modified = [l[3:] for l in dirty.splitlines() if not l.startswith("??")]
+    untracked = [l[3:] for l in dirty.splitlines() if l.startswith("??")]
+    if modified:
+        notes.append("uncommitted changes to tracked files: " + ", ".join(modified[:5]))
+    if untracked:
+        notes.append("untracked files left (often test caches): " + ", ".join(untracked[:5]))
+    if status == "done" and count == "0":
+        notes.append("status done but no commits")
+
+    usage = res.get("usage") or {}
+    e.update(status=status, finished=now(), head_sha=head, commits=int(count or 0),
+             diff=f"{files} files, +{added} -{removed}", diff_lines=added + removed,
+             cost_usd=res.get("total_cost_usd"), turns=res.get("num_turns"),
+             used_models=used_models, notes=notes)
+    e.pop("pid", None)
+    spend = {
+        "ts": now(), "req": req_id, "task": task, "from": e["from"],
+        "repo": os.path.basename(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")[1].removesuffix("/.git")),
+        "backend": "claude", "model": used_models[0] if used_models else e.get("model"),
+        "status": status, "duration_s": int(time.time() - e.get("started_ts", time.time())),
+        "turns": res.get("num_turns"),
+        "input_tokens": (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+                        + (usage.get("cache_read_input_tokens") or 0),
+        "cache_read_tokens": usage.get("cache_read_input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "cost_usd": res.get("total_cost_usd"),
+        "cost_source": "reported" if res.get("total_cost_usd") is not None else "unknown",
+        "commits": int(count or 0), "diff_lines": added + removed,
+    }
+    with open(SPEND, "a") as f:
+        f.write(json.dumps(spend) + "\n")
+    log(f"FINISH {key} {status} cost={spend['cost_usd']} commits={count}" + (f" notes={len(notes)}" if notes else ""))
+
+
+def write_summary(req, reg, error=None):
+    out_dir = os.path.join(OUTBOX, req.get("from", "unknown"), req["id"])
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "SUMMARY.md")
+    if error:
+        write_atomic(path, f"FAILED: {error}\n")
+        return
+    entries = [(t["task"], reg[f"{req['id']}/{t['task']}"]) for t in req["tasks"]]
+    by = {}
+    for _, e in entries:
+        by[e["status"]] = by.get(e["status"], 0) + 1
+    cost = sum(e.get("cost_usd") or 0 for _, e in entries)
+    head = ", ".join(f"{n} {s}" for s, n in sorted(by.items()))
+    rows = ["| Task | Model | Status | Worktree @ HEAD | Commits | Diff | Cost | Report |",
+            "|------|-------|--------|-----------------|---------|------|------|--------|"]
+    notes = []
+    for tid, e in entries:
+        model = ", ".join(e.get("used_models") or []) or e.get("model", "-")
+        c = f"${e['cost_usd']:.2f}" if e.get("cost_usd") is not None else "-"
+        rows.append(f"| {tid} | {model} | {e['status']} | {e.get('cwd', '-')} @ {(e.get('head_sha') or '-')[:9]} "
+                    f"| {e.get('commits', 0)} | {e.get('diff', '-')} | {c} | {tid}.md |")
+        for n in e.get("notes") or []:
+            notes.append(f"- {tid}: {n}")
+    text = (f"Request {req['id']} from {req['from']}: {len(entries)} tasks, {head}, cost ${cost:.2f}\n\n"
+            + "\n".join(rows) + "\n")
+    if notes:
+        text += "\nDispatcher notes:\n\n" + "\n".join(notes) + "\n"
+    text += "\nVerify every task before use: read the diff, rerun the acceptance commands, check each claim in the report.\n"
+    write_atomic(path, text)
+
+
+# ---------- dispatcher ----------
+
+def recover_entry(req, t):
+    """Rebuild a lost registry entry from the run directory."""
+    run_dir = os.path.join(RUNS, req["id"], t["task"])
+    e = {"from": req["from"], "model": t.get("model", DEFAULT_MODEL), "cwd": os.path.realpath(t["cwd"]),
+         "base_sha": t["base_sha"], "lock": t.get("lock") or None, "queued": now()}
+    prompt = os.path.join(run_dir, "prompt.md")
+    result = os.path.join(run_dir, "result.json")
+    if not os.path.exists(prompt):
+        e["status"] = "queued"  # never launched
+    elif os.path.getsize(result) if os.path.exists(result) else 0:
+        # launched and exited: finish() reads result.json and the report
+        e.update(status="running", pid=None, started_ts=os.path.getmtime(prompt))
+    else:
+        # launched, no result: may still run or may have died; never relaunch blindly
+        e.update(status="failed", finished=now(), notes=["registry entry lost while the minion ran; no result.json"])
+    return e
+
+
+def run():
+    for d in (INBOX, PROC, DONE, RUNS, OUTBOX, GH_EMPTY):
+        os.makedirs(d, exist_ok=True)
+    old = load_json(PIDFILE, None) if os.path.exists(PIDFILE) else None
+    if isinstance(old, int) and old != os.getpid() and pid_alive(old):
+        sys.exit(f"xminions is already running as pid {old}")
+    if not shutil.which("claude"):
+        sys.exit("claude is not on PATH")
+    err = prepare_config_dir()
+    if err:
+        sys.exit(err)
+    write_atomic(PIDFILE, str(os.getpid()))
+
+    reg = load_json(REGISTRY, {})
+    children = {}  # key -> Popen, for tasks this process launched
+    stop = {"flag": False}
+
+    def on_signal(signum, _):
+        stop["flag"] = True
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    requests = {}
+    for name in sorted(os.listdir(PROC)):
+        if name.endswith(".json"):
+            requests[name[:-5]] = load_json(os.path.join(PROC, name), None)
+    for req_id, req in requests.items():
+        for t in req["tasks"]:
+            key = f"{req_id}/{t['task']}"
+            if key not in reg:
+                reg[key] = recover_entry(req, t)
+                log(f"RECOVER {key} registry entry lost, rebuilt as {reg[key]['status']}")
+    write_atomic(REGISTRY, json.dumps(reg, indent=2))
+    adopted = [k for k, e in reg.items() if e.get("status") == "running"]
+    log(f"START pid={os.getpid()} max_global={MAX_GLOBAL} resumed_requests={len(requests)} adopted={len(adopted)}")
+
+    last_beat = 0
+    while not stop["flag"]:
+        # new requests
+        for name in sorted(os.listdir(INBOX)):
+            if not name.endswith(".json"):
+                continue
+            req_id = name[:-5]
+            src = os.path.join(INBOX, name)
+            req = load_json(src, None)
+            if req is None:
+                if time.time() - os.path.getmtime(src) > 30:
+                    log(f"REJECT {req_id} unparseable JSON")
+                    os.replace(src, os.path.join(DONE, name))
+                continue
+            err = validate_request(req, req_id)
+            if err:
+                req.setdefault("id", req_id)
+                write_summary(req, reg, error=err)
+                os.replace(src, os.path.join(DONE, name))
+                log(f"REJECT {req_id} from={req.get('from')} {err}")
+                continue
+            for t in req["tasks"]:
+                reg[f"{req_id}/{t['task']}"] = {
+                    "from": req["from"], "status": "queued", "model": t.get("model", DEFAULT_MODEL),
+                    "cwd": os.path.realpath(t["cwd"]), "base_sha": t["base_sha"], "lock": t.get("lock") or None,
+                    "queued": now()}
+            os.replace(src, os.path.join(PROC, name))
+            requests[req_id] = req
+            write_atomic(REGISTRY, json.dumps(reg, indent=2))
+            log(f"ACCEPT {req_id} from={req['from']} tasks={len(req['tasks'])}")
+
+        # finished or timed-out minions
+        for key, e in list(reg.items()):
+            if e.get("status") != "running":
+                continue
+            req_id = key.split("/", 1)[0]
+            req = requests.get(req_id) or {}
+            timeout = 60 * (req.get("timeout_min") or DEFAULT_TIMEOUT_MIN)
+            p = children.get(key)
+            exited = (p.poll() is not None) if p else not pid_alive(e.get("pid", -1))
+            if not exited and time.time() - e.get("started_ts", time.time()) > timeout:
+                try:
+                    os.killpg(e["pid"], signal.SIGTERM)
+                    time.sleep(3)
+                    os.killpg(e["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if p:
+                    p.wait()
+                finish(reg, key, timed_out=True)
+                children.pop(key, None)
+                write_atomic(REGISTRY, json.dumps(reg, indent=2))
+            elif exited:
+                finish(reg, key)
+                children.pop(key, None)
+                write_atomic(REGISTRY, json.dumps(reg, indent=2))
+
+        # launch queued tasks
+        running = [e for e in reg.values() if e.get("status") == "running"]
+        running_cwds = {e["cwd"] for e in running}
+        held = {e["lock"] for e in running if e.get("lock")}
+        for req_id, req in requests.items():
+            for t in req["tasks"]:
+                key = f"{req_id}/{t['task']}"
+                e = reg[key]
+                if e["status"] != "queued":
+                    continue
+                if len(running) >= MAX_GLOBAL:
+                    break
+                mine = sum(1 for k, x in reg.items() if k.startswith(req_id + "/") and x["status"] == "running")
+                if mine >= min(req.get("max_parallel") or MAX_GLOBAL, MAX_GLOBAL):
+                    break
+                if e.get("lock") and e["lock"] in held:
+                    continue
+                err = check_worktree(t, running_cwds)
+                p = None if err else launch(reg, req, t)
+                if isinstance(p, str):
+                    err = p
+                if err:
+                    e.update(status="rejected", finished=now(), notes=[err])
+                    log(f"REJECT-TASK {key} {err}")
+                else:
+                    children[key] = p
+                    running.append(e)
+                    running_cwds.add(e["cwd"])
+                    if e.get("lock"):
+                        held.add(e["lock"])
+                write_atomic(REGISTRY, json.dumps(reg, indent=2))
+
+        # completed requests
+        for req_id, req in list(requests.items()):
+            if all(reg[f"{req_id}/{t['task']}"]["status"] in TERMINAL for t in req["tasks"]):
+                write_summary(req, reg)
+                os.replace(os.path.join(PROC, req_id + ".json"), os.path.join(DONE, req_id + ".json"))
+                del requests[req_id]
+                log(f"COMPLETE {req_id} from={req['from']}")
+
+        if time.time() - last_beat >= HEARTBEAT:
+            q = sum(1 for e in reg.values() if e.get("status") == "queued")
+            r = sum(1 for e in reg.values() if e.get("status") == "running")
+            log(f"HEARTBEAT running={r} queued={q}")
+            last_beat = time.time()
+        time.sleep(TICK)
+
+    log("STOP minions keep running; the next start adopts them")
+    try:
+        os.remove(PIDFILE)
+    except OSError:
+        pass
+
+
+# ---------- reports ----------
+
+def status():
+    reg = load_json(REGISTRY, {})
+    live = {k: e for k, e in reg.items() if e.get("status") in ("queued", "running")}
+    if not live:
+        print("no queued or running tasks")
+    for k, e in live.items():
+        age = int((time.time() - e["started_ts"]) / 60) if e.get("started_ts") else 0
+        print(f"{e['status']:8} {k:40} {e.get('model', ''):18} {age:4}m  {e.get('cwd', '')}")
+
+
+def spend(argv):
+    since, by = None, ["day", "model"]
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--since":
+            since, i = argv[i + 1], i + 2
+        elif argv[i] == "--by":
+            by, i = argv[i + 1].split(","), i + 2
+        else:
+            sys.exit(f"unknown argument {argv[i]}")
+    groups = {}
+    try:
+        lines = open(SPEND).read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        r["day"] = r["ts"][:10]
+        if since and r["day"] < since:
+            continue
+        k = tuple(str(r.get(f)) for f in by)
+        g = groups.setdefault(k, {"tasks": 0, "done": 0, "cost": 0.0, "estimated": 0, "in": 0, "out": 0, "lines": 0, "wasted": 0.0})
+        c = r.get("cost_usd") or 0
+        g["tasks"] += 1
+        g["cost"] += c
+        g["in"] += r.get("input_tokens") or 0
+        g["out"] += r.get("output_tokens") or 0
+        g["lines"] += r.get("diff_lines") or 0
+        g["estimated"] += r.get("cost_source") != "reported"
+        if r.get("status") == "done":
+            g["done"] += 1
+        else:
+            g["wasted"] += c
+    hdr = " | ".join(by) + " | tasks | done | cost $ | not-done $ | $/done task | $/diff line | in tok | out tok | est"
+    print(hdr)
+    tot = 0.0
+    for k in sorted(groups):
+        g = groups[k]
+        tot += g["cost"]
+        per_done = f"{g['cost'] / g['done']:.2f}" if g["done"] else "-"
+        per_line = f"{g['cost'] / g['lines']:.3f}" if g["lines"] else "-"
+        print(" | ".join(k) + f" | {g['tasks']} | {g['done']} | {g['cost']:.2f} | {g['wasted']:.2f} | {per_done} | {per_line} | {g['in']} | {g['out']} | {g['estimated']}")
+    print(f"total ${tot:.2f}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        run()
+    elif cmd == "status":
+        status()
+    elif cmd == "spend":
+        spend(sys.argv[2:])
+    else:
+        sys.exit(__doc__)
