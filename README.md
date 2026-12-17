@@ -4,6 +4,84 @@ xminions runs implementation tasks as unattended Claude Code minions, several at
 
 xminions is for writing code only. Questions, plans and reviews belong elsewhere.
 
+## A day with xminions
+
+You keep one terminal open with `xminions` running, and you work in your usual Claude Code session. The minions run elsewhere, so your session stays free for the work that needs you.
+
+### Morning
+
+Start the dispatcher in a spare terminal and leave it there:
+
+```sh
+xminions
+```
+
+It prints a `HEARTBEAT` line every minute and costs nothing while idle.
+
+### Handing out work
+
+You have the issue list or plan in front of you, and some of it is routine: a migration, a new endpoint that follows an existing pattern, a batch of small fixes. In your Claude Code session, describe the work and say where it goes:
+
+```
+/xminion implement #412, #415 and #418 on top of release-2.3.
+#415 needs a decision on the retry limit; I haven't picked one, so ask me.
+```
+
+The session reads the issues and the code, then for each task:
+
+1. Creates a worktree on its own branch from `release-2.3`.
+2. Writes a brief: the goal, the decisions already made, the files to read, the acceptance commands (tests, lint, build) and what not to touch.
+3. Sends all three tasks as one request and waits in the background.
+
+You go back to your own work: the design question, the review, the bug that needs you.
+
+### Results
+
+A few minutes later the session tells you what came back:
+
+```
+Request 20261216-101500-3fa: 3 tasks, 2 done, 1 question, cost $0.61
+
+t1 #412  done      2 commits, 4 files, +120 -8   $0.24
+t2 #415  question  "Retry limit: 3 with backoff, or configurable?"
+t3 #418  done      1 commit, 2 files, +31 -2     $0.19
+```
+
+The session does not take the minions' word for it. For each done task, it:
+
+- reads the diff;
+- checks that only files in scope changed;
+- reruns the acceptance commands;
+- checks each claim in the report against the code.
+
+If a claim does not hold, it says so and the task is redone. It does not push anything that fails these checks.
+
+### Answering a question
+
+Answer in the same session:
+
+```
+Make it configurable, default 3.
+```
+
+The session sends a follow-up that resumes the same minion session, so the minion continues with everything it already read. The answer comes back as another commit in the same worktree.
+
+### Pull requests
+
+Once you have looked at the verified diffs, ask the session to open the pull requests. It pushes each branch and writes the title and body itself. Minions cannot push, so nothing reaches the remote without going through your session first.
+
+### End of the day
+
+- `xminions status` shows anything still running.
+- `xminions spend --since <date>` shows what the minions cost, by day and model. It also shows how much went to tasks that did not finish.
+- Remove worktrees whose branches are merged. Neither xminions nor the minion removes them for you.
+
+You can stop the dispatcher with Ctrl-C at any time. Minions still running carry on, and the next start picks them up.
+
+### What to send and what to keep
+
+Send xminions well-bounded work you can check from its output: code that follows an existing pattern, mechanical refactors, tests for existing code, small fixes with a clear acceptance command. Keep the work where the decisions are still open: design, debugging an unclear failure, anything that needs a conversation. A minion that meets an undecided question stops and asks rather than guessing, but a brief with the decisions already made gets better results.
+
 ## Contents
 
 - `bin/xminions`: the dispatcher, a Python 3 script with no dependencies outside the standard library.
