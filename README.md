@@ -70,6 +70,25 @@ The session sends a follow-up that resumes the same minion session, so the minio
 
 Once you have looked at the verified diffs, ask the session to open the pull requests. It pushes each branch and writes the title and body itself. Minions cannot push, so nothing reaches the remote without going through your session first.
 
+### Working on an existing pull request
+
+The same flow works on a pull request that is already open, yours or a teammate's:
+
+```
+/xminion do PR 431: address the review comments and fix the failing lint job
+/xminion finish PR 452, the remaining checklist items in its description
+```
+
+Minions cannot use `gh`, so the session gathers what they need first:
+
+- the description and the open review threads;
+- the failing CI job logs;
+- the branch, checked out into a new worktree at the pull request's HEAD.
+
+It then writes one brief per independent piece of work. Review comments on different files can go to different minions, in separate worktrees branched from the PR head. Work that touches the same files stays in one task. Each brief quotes the comment or the error, with `file:line`.
+
+When the results come back, the session verifies them as usual. It then puts the commits on the pull request branch, cherry-picking them if more than one worktree was used, and pushes. It replies to each review thread it addressed, citing the fixing commit, and leaves resolving the threads to the reviewer. A comment the minion pushed back on, or one that needs a decision, comes to you first.
+
 ### End of the day
 
 - `xminions status` shows anything still running.

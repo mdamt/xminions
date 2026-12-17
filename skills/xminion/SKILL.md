@@ -1,6 +1,6 @@
 ---
 name: xminion
-description: Hand implementation tasks to xminions, which runs each one as an unattended Claude minion in a worktree you create, then verify the commits and open the PRs yourself. Use when told to "send this to xminions", "have minions implement ...", or to fan out several independent coding tasks. Not for questions, plans or reviews.
+description: Hand implementation tasks to xminions, which runs each one as an unattended Claude minion in a worktree you create, then verify the commits and open the PRs yourself. Use when told to "send this to xminions", "have minions implement ...", or to fan out several independent coding tasks, including the review comments and CI failures of an open PR ("do PR 431"). Not for questions, plans or reviews.
 ---
 
 # Hand tasks to xminions
@@ -22,6 +22,14 @@ The last `HEARTBEAT` line in `~/.xminions/hub.log` must be under 5 minutes old. 
 ## 3. Split the work
 
 Each task must stand alone: it does not need another task's output and does not touch the same files. A task that depends on another goes in a later request, sent after the first one returns. Every task is code that ends in commits; a task that only asks for an answer is refused.
+
+When the work is an existing pull request ("do PR 431", "address the review on PR 431"), gather what minions cannot fetch, because they have no `gh`:
+
+1. `gh pr view <n> --json headRefName,headRefOid,baseRefName,body` for the branch, the head SHA and the description.
+2. The open review threads, from `gh api graphql` on `reviewThreads` (unresolved only), each with its path, line and comment text.
+3. The failing CI jobs, from `gh pr checks <n>` and `gh run view <run> --log-failed`, trimmed to the error.
+
+Base every worktree on the PR head (`git fetch origin pull/<n>/head`, then `worktree add -b <branch> <path> <headRefOid>`). Give each independent group of comments or failures its own task. Keep comments on the same file in one task. Quote each comment or error with `file:line` in the brief. A comment that asks for a decision, rather than a change, goes to the user instead of to a minion.
 
 ## 4. Create one worktree per task
 
@@ -105,7 +113,9 @@ For a `question` or `blocked` task, give the user the minion's stated need. Once
 
 ## 9. Push and open the PR
 
-Only after step 8: push the branch and open the PR yourself, with a title and body that follow the repository's conventions. Remove the worktree once the branch is merged or dropped. Neither xminions nor the minion ever removes it.
+Only after step 8: push the branch and open the PR yourself, with a title and body that follow the repository's conventions. For an existing pull request, put the verified commits on its branch, cherry-picking in order when several worktrees were used. Push to the PR's head branch, never force, and only if its head is still the `headRefOid` you started from. If someone pushed meanwhile, rebase the commits onto the new head locally, rerun the acceptance commands, then push. Reply to each addressed review thread with the fixing commit and leave resolving it to the reviewer. Tell the user about any comment the minion pushed back on.
+
+Remove the worktree once the branch is merged or dropped. Neither xminions nor the minion ever removes it.
 
 ## Spend
 
