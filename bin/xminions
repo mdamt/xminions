@@ -85,6 +85,21 @@ def git(cwd, *args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
+def kill_group(pid, p):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        # macOS: EPERM when only a zombie is left in the group
+        except (ProcessLookupError, PermissionError):
+            break
+        if sig == signal.SIGTERM:
+            time.sleep(3)
+        if p:
+            p.poll()
+    if p:
+        p.wait()
+
+
 def pid_alive(pid):
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -512,14 +527,7 @@ def run():
             p = children.get(key)
             exited = (p.poll() is not None) if p else not pid_alive(e.get("pid", -1))
             if not exited and time.time() - e.get("started_ts", time.time()) > timeout:
-                try:
-                    os.killpg(e["pid"], signal.SIGTERM)
-                    time.sleep(3)
-                    os.killpg(e["pid"], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                if p:
-                    p.wait()
+                kill_group(e["pid"], p)
                 finish(reg, key, timed_out=True)
                 children.pop(key, None)
                 write_atomic(REGISTRY, json.dumps(reg, indent=2))
