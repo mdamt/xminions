@@ -1,6 +1,6 @@
 ---
 name: xminion
-description: Hand implementation tasks to xminions, which runs each one as an unattended Claude minion in a worktree you create, then verify the commits and open the PRs yourself. Use when told to "send this to xminions", "have minions implement ...", or to fan out several independent coding tasks, including the review comments and CI failures of an open PR ("do PR 431"). Not for questions, plans or reviews.
+description: Hand implementation tasks to xminions, which runs each one as an unattended Claude minion in a worktree you create, then verify the commits and open the PRs yourself. Use when told to "ask xminions to ...", "have xminions ...", "send this to xminions", "have minions implement ...", or to fan out several independent coding tasks, including the review comments and CI failures of an open PR ("ask xminions to do PR 431"). Not for questions, plans or reviews.
 ---
 
 # Hand tasks to xminions

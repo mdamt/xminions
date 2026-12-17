@@ -20,11 +20,11 @@ It prints a `HEARTBEAT` line every minute and costs nothing while idle.
 
 ### Handing out work
 
-You have the issue list or plan in front of you, and some of it is routine: a migration, a new endpoint that follows an existing pattern, a batch of small fixes. In your Claude Code session, describe the work and say where it goes:
+You have the issue list or plan in front of you, and some of it is routine: a migration, a new endpoint that follows an existing pattern, a batch of small fixes. In your Claude Code session, ask for it in plain words:
 
 ```
-/xminion implement #412, #415 and #418 on top of release-2.3.
-#415 needs a decision on the retry limit; I haven't picked one, so ask me.
+Ask xminions to implement #412, #415 and #418 on top of release-2.3.
+I haven't picked a retry limit for #415, so have it ask me.
 ```
 
 The session reads the issues and the code, then for each task:
@@ -75,8 +75,8 @@ Once you have looked at the verified diffs, ask the session to open the pull req
 The same flow works on a pull request that is already open, yours or a teammate's:
 
 ```
-/xminion do PR 431: address the review comments and fix the failing lint job
-/xminion finish PR 452, the remaining checklist items in its description
+Ask xminions to do PR 431: the review comments and the failing lint job.
+Have xminions finish the remaining checklist items in PR 452.
 ```
 
 Minions cannot use `gh`, so the session gathers what they need first:
